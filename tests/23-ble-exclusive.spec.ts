@@ -33,6 +33,8 @@ test.describe('BLE の書き込みを1つずつ流す', () => {
       tr.device = { name: 'M110', gatt: { connected: true } };
       tr.connected = true;
       tr.writeChar = { writeValueWithoutResponse: write, writeValue: write };
+      // 通知が無いと問い合わせ自体を送らない(本家 #49)ので、通知ありの機体として扱う
+      tr.notifyChar = { addEventListener() {}, removeEventListener() {} };
       tr.delay = (ms: number) => new Promise(r => setTimeout(r, Math.min(ms, 5)));
 
       const widthBytes = 48, heightLines = 40;
