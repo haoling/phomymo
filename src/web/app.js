@@ -5,11 +5,11 @@
  */
 
 import { CanvasRenderer } from './canvas.js?v=120';
-import { BLETransport } from './ble.js?v=104';
-import { USBTransport } from './usb.js?v=101';
+import { BLETransport } from './ble.js?v=105';
+import { USBTransport } from './usb.js?v=102';
 import { normalizeMirror, defaultOrientFor, DEFAULT_MIRROR } from './mirror.js';
 import { PRINT_ROTATIONS, ROTATION_FOLLOW_DEVICE, normalizeDesignRotation, getDeviceRotation, setDeviceRotation, resolvePrintRotation, rotatedSize } from './print-rotation.js';
-import { print, printDensityTest, isDSeriesPrinter, isP12Printer, isA30Printer, isTapePrinter, isPM241Printer, isTSPLPrinter, isRotatedPrinter, getPrinterWidthBytes, getPrinterDpi, getPrinterAlignment, getPrinterDescription, isDeviceRecognized, getMatchedPattern, loadPrinterDefinitions, getAllPrinterDefinitions, getPrinterDefinition, getCustomPrinterDefinitions, saveCustomPrinterDefinition, deleteCustomPrinterDefinition, isBuiltinPrinter, resetBuiltinPrinter, getAvailableProtocols, getAvailableLabelPresets, getDetectedDefinition } from './printer.js?v=131';
+import { print, printDensityTest, isDSeriesPrinter, isP12Printer, isA30Printer, isTapePrinter, isPM241Printer, isTSPLPrinter, isRotatedPrinter, getPrinterWidthBytes, getPrinterDpi, getPrinterAlignment, getPrinterDescription, isDeviceRecognized, getMatchedPattern, loadPrinterDefinitions, getAllPrinterDefinitions, getPrinterDefinition, getCustomPrinterDefinitions, saveCustomPrinterDefinition, deleteCustomPrinterDefinition, isBuiltinPrinter, resetBuiltinPrinter, getAvailableProtocols, getAvailableLabelPresets, getDetectedDefinition } from './printer.js?v=132';
 import { densityTestLevels, buildDensityTestElements, DEFAULT_DENSITY_TEST_RANGE } from './density-test.js?v=1';
 import {
   createTextElement,
@@ -207,6 +207,7 @@ const state = {
   transport: null,
   renderer: null,
   canPrint: true,   // Set to false if browser doesn't support Bluetooth/USB
+  printInProgress: false,  // Guards against overlapping print jobs
   currentDesignName: null,  // Name of the currently loaded design
   currentDesignSaved: false, // currentDesignName が保存済みのデザインを指しているか(ファイルからの読み込みは false)
   // 印刷時の回転(デザインごと)。'device' = 接続中の機体の既定に従う、または 0/90/180/270
@@ -2966,6 +2967,8 @@ async function handleBatchPrint() {
     return;
   }
 
+  if (!tryBeginPrint()) return;
+
   const btn = $('#template-print-btn');
   const originalText = btn.textContent;
   const { density, feed, printerModel } = state.printSettings;
@@ -3109,6 +3112,7 @@ async function handleBatchPrint() {
   } finally {
     btn.disabled = false;
     hidePrintProgress();
+    endPrint();
   }
 }
 
@@ -3123,6 +3127,8 @@ async function handlePrintSinglePreview() {
     setStatus(t('status_no_record_to_print'));
     return;
   }
+
+  if (!tryBeginPrint()) return;
 
   const btn = $('#full-preview-print');
   const originalText = btn.textContent;
@@ -3183,6 +3189,7 @@ async function handlePrintSinglePreview() {
     btn.textContent = originalText;
   } finally {
     btn.disabled = false;
+    endPrint();
   }
 }
 
@@ -6023,7 +6030,7 @@ function initPrinterModelPrompt() {
  * @param {MouseEvent} event - Click event (shift+click shows all devices)
  */
 async function handleConnect(event) {
-  // Check if printing is supported in this browser
+  // No transports at all → tell the user which browsers do work
   if (!state.canPrint) {
     alert(t('alert_printing_unavailable'));
     return;
@@ -6135,9 +6142,28 @@ async function handleConnect(event) {
 }
 
 /**
+ * Claim the single print slot. Returns false if a print is already in
+ * progress so a second click cannot start an overlapping job.
+ */
+function tryBeginPrint() {
+  if (state.printInProgress) {
+    setStatus(t('status_print_in_progress'));
+    return false;
+  }
+  state.printInProgress = true;
+  return true;
+}
+
+function endPrint() {
+  state.printInProgress = false;
+}
+
+/**
  * Handle print button click
  */
 async function handlePrint() {
+  if (!tryBeginPrint()) return;
+
   const btn = $('#print-btn');
   const originalText = btn.textContent;
   const { density, copies, feed, printerModel } = state.printSettings;
@@ -6237,6 +6263,7 @@ async function handlePrint() {
     btn.textContent = originalText;
   } finally {
     btn.disabled = false;
+    endPrint();
   }
 }
 
@@ -7185,6 +7212,26 @@ function hideShortcutsModal() {
 }
 
 /**
+ * Disable options in a connection-type <select> whose underlying transport
+ * (Web Bluetooth / WebUSB) isn't exposed by this browser.
+ * @param {HTMLSelectElement|null} selectEl
+ */
+function disableUnsupportedConnOptions(selectEl) {
+  if (!selectEl) return;
+  const hasBluetooth = 'bluetooth' in navigator;
+  const hasUsb = 'usb' in navigator;
+  for (const opt of selectEl.options) {
+    if (opt.value === 'ble' && !hasBluetooth) {
+      opt.disabled = true;
+      opt.title = t('compat_no_web_bluetooth');
+    } else if (opt.value === 'usb' && !hasUsb) {
+      opt.disabled = true;
+      opt.title = t('compat_no_webusb');
+    }
+  }
+}
+
+/**
  * Check browser compatibility
  */
 function checkCompatibility() {
@@ -7196,19 +7243,33 @@ function checkCompatibility() {
     canPrint = false;
   }
 
-  if (!('bluetooth' in navigator)) {
+  const hasBluetooth = 'bluetooth' in navigator;
+  const hasUsb = 'usb' in navigator;
+
+  if (!hasBluetooth) {
     warnings.push(t('compat_no_web_bluetooth'));
-    canPrint = false;
+  }
+  if (!hasUsb) {
+    warnings.push(t('compat_no_webusb'));
   }
 
-  if (!('usb' in navigator)) {
-    console.warn('WebUSB not supported - USB printing will not be available');
+  // Need at least one transport to print at all
+  if (!hasBluetooth && !hasUsb) {
+    canPrint = false;
   }
 
   // Store print capability in state for disabling print buttons
   state.canPrint = canPrint;
 
   if (warnings.length > 0) {
+    // Say what still works when only one transport is missing
+    let subtitleKey = 'compat_subtitle';
+    if (canPrint && !hasBluetooth) {
+      subtitleKey = 'compat_subtitle_usb_only';
+    } else if (canPrint && !hasUsb) {
+      subtitleKey = 'compat_subtitle_bluetooth_only';
+    }
+
     const overlay = document.createElement('div');
     overlay.id = 'compatibility-warning';
     overlay.className = 'fixed inset-0 bg-gray-900/60 backdrop-blur-sm flex items-center justify-center z-50 p-4';
@@ -7222,7 +7283,7 @@ function checkCompatibility() {
             </div>
             <div>
               <h3 class="text-lg font-bold" data-i18n="compat_title">${t('compat_title')}</h3>
-              <p class="text-amber-100 text-xs" data-i18n="compat_subtitle">${t('compat_subtitle')}</p>
+              <p class="text-amber-100 text-xs" data-i18n="${subtitleKey}">${t(subtitleKey)}</p>
             </div>
           </div>
         </div>
@@ -7270,7 +7331,7 @@ function checkCompatibility() {
           <!-- Supported Printers (compact) -->
           <div class="bg-gray-50 rounded-lg p-3 border border-gray-200">
             <p class="text-xs font-medium text-gray-500 uppercase tracking-wide mb-1" data-i18n="supported_printers">${t('supported_printers')}</p>
-            <p class="text-xs text-gray-700">P12, A30, M02-M260, M04S, T02, D30-D110, Q30/Q30S, PM-241</p>
+            <p class="text-xs text-gray-700">P12, A30, M02-M260, M04S, T02, D30-D110, D520, Q30/Q30S, PM-241</p>
           </div>
 
           <!-- Action Button -->
@@ -7504,6 +7565,7 @@ function initMobileUI() {
   const mobileConnType = $('#mobile-conn-type');
   const desktopConnType = $('#conn-type');
   if (mobileConnType && desktopConnType) {
+    disableUnsupportedConnOptions(mobileConnType);
     mobileConnType.value = desktopConnType.value;
     mobileConnType.addEventListener('change', (e) => {
       desktopConnType.value = e.target.value;
@@ -9198,11 +9260,13 @@ function init() {
     setTapeWidth(parseInt(e.target.value, 10));
   });
 
-  // Connection type
+  // Connection type — disable options whose underlying transport is missing
   const connType = $('#conn-type');
-  if (!('usb' in navigator)) {
-    const usbOption = connType.querySelector('option[value="usb"]');
-    if (usbOption) usbOption.remove();
+  disableUnsupportedConnOptions(connType);
+  // If default ('ble') isn't supported, fall back to USB when available
+  if (!('bluetooth' in navigator) && 'usb' in navigator) {
+    state.connectionType = 'usb';
+    if (connType) connType.value = 'usb';
   }
   connType.addEventListener('change', (e) => {
     state.connectionType = e.target.value;
@@ -9433,6 +9497,8 @@ function init() {
 
   // Density test button
   $('#print-density-test').addEventListener('click', async () => {
+    if (!tryBeginPrint()) return;
+
     const btn = $('#print-density-test');
     const originalText = btn.innerHTML;
 
@@ -9511,6 +9577,7 @@ function init() {
     } finally {
       btn.disabled = false;
       btn.innerHTML = originalText;
+      endPrint();
     }
   });
 
