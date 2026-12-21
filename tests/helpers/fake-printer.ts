@@ -31,15 +31,40 @@ export async function installFakePrinter(page: Page, deviceName = 'M110') {
       state.chunks.push(bytes.slice());
     };
 
+    // 通知用キャラクタリスティック。M系列の印刷の終わり(1F F0 05 00)を受けたら、
+    // 実機と同じく「印刷完了」(1A 0F 0C)を通知する。状態の問い合わせには返事しない
+    const notifyListeners: Function[] = [];
+    const notifyChar = {
+      properties: { notify: true },
+      async startNotifications() { return notifyChar; },
+      async stopNotifications() { return notifyChar; },
+      addEventListener(type: string, fn: Function) {
+        if (type === 'characteristicvaluechanged') notifyListeners.push(fn);
+      },
+      removeEventListener(type: string, fn: Function) {
+        const i = notifyListeners.indexOf(fn);
+        if (i >= 0) notifyListeners.splice(i, 1);
+      },
+    };
+    const notify = (bytes: number[]) => {
+      const value = new DataView(new Uint8Array(bytes).buffer);
+      for (const fn of notifyListeners.slice()) fn({ target: { value } });
+    };
+    const writeAndReply = (buf: ArrayBuffer | ArrayBufferView) => {
+      record(buf);
+      const last = state.chunks[state.chunks.length - 1];
+      if (last.length >= 4 && last[0] === 0x1f && last[1] === 0xf0 && last[2] === 0x05 && last[3] === 0x00) {
+        setTimeout(() => notify([0x1a, 0x0f, 0x0c]), 30);
+      }
+    };
     const writeChar = {
       properties: { write: true, writeWithoutResponse: true, read: false, notify: false },
-      async writeValueWithoutResponse(buf: ArrayBuffer | ArrayBufferView) { record(buf); },
-      async writeValue(buf: ArrayBuffer | ArrayBufferView) { record(buf); },
+      async writeValueWithoutResponse(buf: ArrayBuffer | ArrayBufferView) { writeAndReply(buf); },
+      async writeValue(buf: ArrayBuffer | ArrayBufferView) { writeAndReply(buf); },
     };
     const service = {
       async getCharacteristic(uuid: unknown) {
-        // 通知用キャラクタリスティックは無いものとして扱う(アプリ側は待ち時間で代替する)
-        if (uuid === 0xff03 || String(uuid).toLowerCase().includes('ff03')) throw new Error('not supported');
+        if (uuid === 0xff03 || String(uuid).toLowerCase().includes('ff03')) return notifyChar;
         return writeChar;
       },
     };
